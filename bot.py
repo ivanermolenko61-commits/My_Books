@@ -70,7 +70,8 @@ def listing(db, chat, after=0, single=False):
     keyboard = []
     for number, (key, title) in enumerate(rows[:PAGE], start + 1):
         lines.append(f"{number}. {title}")
-        keyboard.append([button(f"№ {number} · Прочитано", f"done:{key}")])
+        keyboard.append([button(f"№ {number} · Прочитано", f"done:{key}"),
+                         button("Фото", f"photo:{key}")])
     if len(rows) > PAGE:
         keyboard.append([button("Дальше →", f"page:{rows[PAGE - 1][0]}")])
     return "\n".join(lines), {"inline_keyboard": keyboard}
@@ -84,6 +85,14 @@ def route(db, message, action=None):
             return "Открой очередь ещё раз.", MENU
         if verb == "page":
             return listing(db, chat, int(key))
+        if verb == "photo":
+            row = db.execute("SELECT b.title,c.photo FROM books b LEFT JOIN book_cards c "
+                             "ON c.book_id=b.id WHERE b.chat=? AND b.id=?", (chat, int(key))).fetchone()
+            if row is None:
+                return "Книга не найдена.", MENU
+            if row[1] is None:
+                return f"Для книги «{row[0]}» пока нет фотографии обложки.", MENU
+            return BookPhoto(row[0], row[1]), MENU
         if verb == "done":
             row = db.execute("SELECT title,finished FROM books WHERE chat=? AND id=?",
                              (chat, int(key))).fetchone()
