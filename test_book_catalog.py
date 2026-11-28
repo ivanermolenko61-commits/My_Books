@@ -94,3 +94,27 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(parts["caption"].decode(), "Книга")
         self.assertEqual(parts["photo"], b"\xff\xd8\xff\xd9")
         self.assertEqual(json.loads(parts["reply_markup"]), markup)
+
+
+class ServerCatalogTests(unittest.TestCase):
+    def test_preloaded_catalog_only_binds_authenticated_private_owner_once(self):
+        from book_catalog import bind_catalog
+        db = connect(":memory:")
+        self.addCleanup(db.close)
+        with db:
+            db.execute("INSERT INTO owner_catalogs(username,archive) VALUES (?,?)", ("reader",archive(["Первая","Вторая"])))
+        for chat, sender in [({"id":5,"type":"group"},{"id":5,"username":"reader"}),
+                             ({"id":5,"type":"private"},{"id":4,"username":"reader"}),
+                             ({"id":6,"type":"private"},{"id":6,"username":"another"})]:
+            bind_catalog(db, chat, sender)
+        self.assertEqual(db.execute("SELECT count(*) FROM books").fetchone(), (0,))
+        owner = {"id":7,"type":"private"}
+        bind_catalog(db, owner, {"id":7,"username":"Reader"})
+        self.assertEqual(route(db, message("/next"))[0].caption.splitlines()[0], "Первая")
+        with db:
+            db.execute("UPDATE books SET finished=1 WHERE title='Первая' AND chat=7")
+        bind_catalog(db, owner, {"id":7,"username":"reader"})
+        bind_catalog(db, {"id":8,"type":"private"}, {"id":8,"username":"reader"})
+        self.assertEqual(route(db, message("/next"))[0].caption.splitlines()[0], "Вторая")
+        self.assertEqual(db.execute("SELECT bound_chat,archive FROM owner_catalogs").fetchone(),(7,None))
+        self.assertEqual(db.execute("SELECT count(*) FROM books WHERE chat=8").fetchone(), (0,))

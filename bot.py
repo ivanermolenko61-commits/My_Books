@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from book_catalog import BookPhoto, MAX_ARCHIVE, import_catalog
+from book_catalog import BookPhoto, MAX_ARCHIVE, bind_catalog, import_catalog
 
 
 MENU = {"keyboard": [["Вся очередь", "Следующая книга"]], "resize_keyboard": True}
@@ -27,6 +27,10 @@ def connect(path):
         CREATE TABLE IF NOT EXISTS book_cards (
             book_id INTEGER PRIMARY KEY REFERENCES books(id), sort_order INTEGER,
             caption TEXT NOT NULL, photo BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS owner_catalogs (
+            username TEXT PRIMARY KEY COLLATE NOCASE, archive BLOB, bound_chat INTEGER,
+            CHECK ((archive IS NULL) != (bound_chat IS NULL))
         );
         CREATE INDEX IF NOT EXISTS queue ON books(chat, finished, id);
         CREATE TABLE IF NOT EXISTS additions (chat INTEGER, message INTEGER,
@@ -196,6 +200,8 @@ def run():
                 callback = update.get("callback_query", {})
                 message = callback.get("message") or update.get("message", {})
                 if message.get("chat", {}).get("type") == "private":
+                    sender = (callback or message).get("from", {})
+                    bind_catalog(db, message["chat"], sender)
                     if "document" in message and not callback:
                         reply, markup = import_document(db, message["chat"]["id"], message["document"], download)
                     else:

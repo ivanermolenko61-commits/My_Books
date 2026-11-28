@@ -72,20 +72,41 @@ def read_catalog(raw):
 def import_catalog(db, chat, raw):
     cards = read_catalog(raw)
     with db:
-        # Obtain the write lock before matching titles against the current queue.
-        db.execute("UPDATE book_cards SET sort_order=NULL WHERE book_id IN "
-                   "(SELECT id FROM books WHERE chat=?) AND sort_order IS NOT NULL", (chat,))
-        existing = {}
-        for key, title in db.execute("SELECT id,title FROM books WHERE chat=? ORDER BY finished DESC,id", (chat,)):
-            existing.setdefault(title_key(title), key)
-        added = 0
-        for position, (title, caption, photo) in enumerate(cards):
-            key = existing.get(title_key(title))
-            if key is None:
-                key = db.execute("INSERT INTO books(chat,title) VALUES (?,?)", (chat, title)).lastrowid
-                added += 1
-            db.execute("INSERT INTO book_cards(book_id,sort_order,caption,photo) VALUES (?,?,?,?) "
-                       "ON CONFLICT(book_id) DO UPDATE SET sort_order=excluded.sort_order, "
-                       "caption=excluded.caption,photo=excluded.photo",
-                       (key, position - len(cards), caption, sqlite3.Binary(photo)))
+        return store_cards(db, chat, cards)
+
+
+def bind_catalog(db, chat, sender):
+    username = sender.get("username")
+    if chat.get("type") != "private" or sender.get("id") != chat["id"] or not username:
+        return
+    row = db.execute("SELECT archive FROM owner_catalogs WHERE username=? AND bound_chat IS NULL",
+                     (username,)).fetchone()
+    if row is None:
+        return
+    cards = read_catalog(row[0])
+    with db:
+        claimed = db.execute("UPDATE owner_catalogs SET bound_chat=?, archive=NULL "
+                             "WHERE username=? AND bound_chat IS NULL AND archive=?",
+                             (chat["id"], username, row[0])).rowcount
+        if claimed:
+            store_cards(db, chat["id"], cards)
+
+
+def store_cards(db, chat, cards):
+    # Obtain the write lock before matching titles against the current queue.
+    db.execute("UPDATE book_cards SET sort_order=NULL WHERE book_id IN "
+               "(SELECT id FROM books WHERE chat=?) AND sort_order IS NOT NULL", (chat,))
+    existing = {}
+    for key, title in db.execute("SELECT id,title FROM books WHERE chat=? ORDER BY finished DESC,id", (chat,)):
+        existing.setdefault(title_key(title), key)
+    added = 0
+    for position, (title, caption, photo) in enumerate(cards):
+        key = existing.get(title_key(title))
+        if key is None:
+            key = db.execute("INSERT INTO books(chat,title) VALUES (?,?)", (chat, title)).lastrowid
+            added += 1
+        db.execute("INSERT INTO book_cards(book_id,sort_order,caption,photo) VALUES (?,?,?,?) "
+                   "ON CONFLICT(book_id) DO UPDATE SET sort_order=excluded.sort_order, "
+                   "caption=excluded.caption,photo=excluded.photo",
+                   (key, position - len(cards), caption, sqlite3.Binary(photo)))
     return f"Томов с обложками — {len(cards)}. Добавлено новых — {added}. Отметки о прочтении сохранены."
