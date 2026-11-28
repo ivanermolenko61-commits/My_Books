@@ -99,10 +99,12 @@ def route(db, message, action=None):
 
 
 def run():
-    token = os.getenv("BOOK_BOT_TOKEN") or getpass.getpass("Токен книжного бота из BotFather: ")
+    token = os.getenv("BOOK_BOT_TOKEN") or os.getenv("BOT_TOKEN") or getpass.getpass("Токен книжного бота из BotFather: ")
     if not token.strip():
         raise SystemExit("Нужен токен книжного бота.")
-    db = connect(Path(__file__).with_name("books.sqlite3"))
+    data_dir = Path(os.getenv("DATA_DIR") or Path(__file__).resolve().parent)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db = connect(data_dir / "books.sqlite3")
 
     def api(method, **params):
         request = Request(f"https://api.telegram.org/bot{token.strip()}/{method}",
