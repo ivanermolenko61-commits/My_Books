@@ -1,0 +1,96 @@
+import io
+import json
+import sqlite3
+import tempfile
+import unittest
+import zipfile
+from email import message_from_bytes
+from email.policy import default
+from pathlib import Path
+
+from bot import BookPhoto, connect, import_document, route, send_reply, telegram_body
+from book_catalog import import_catalog
+
+
+def archive(titles):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        rows = []
+        for position, title in enumerate(titles, 1):
+            cover = f"covers/{position}.jpg"
+            bundle.writestr(cover, b"\xff\xd8\xff" + bytes([position]) + b"\xff\xd9")
+            rows.append(dict(title=title, cover=cover, position=position, reading_note="Пометка"))
+        bundle.writestr("queue.json", json.dumps(rows))
+    return buffer.getvalue()
+
+
+def message(text):
+    return {"chat": {"id": 7}, "message_id": 1, "text": text}
+
+
+class CatalogTests(unittest.TestCase):
+    def test_legacy_queue_import_read_restart_and_pagination(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "old.sqlite3"
+            old = sqlite3.connect(path)
+            old.execute("CREATE TABLE books(id INTEGER PRIMARY KEY,chat INTEGER NOT NULL,title TEXT NOT NULL,"
+                        "finished INTEGER NOT NULL DEFAULT 0)")
+            old.executemany("INSERT INTO books(chat,title,finished) VALUES(?,?,?)",
+                            [(7, "Старая", 0), (7, "Том 7", 0), (7, "ТОМ 3", 1), (8, "Чужая", 0)])
+            old.commit()
+            old.close()
+            bundle = archive([f"Том {n}" for n in range(1, 10)])
+            db = connect(path)
+            try:
+                import_document(db, 7, {"file_name": "books.zip", "file_id": "local"}, lambda _: bundle)
+                page, keys = route(db, message("/queue"))
+                self.assertIn("6. Том 7", page)
+                self.assertNotIn("ТОМ 3", page)
+                after = keys["inline_keyboard"][-1][0]["callback_data"]
+                page2, _ = route(db, message(""), after)
+                self.assertEqual(page2.splitlines()[1:], ["7. Том 8", "8. Том 9", "9. Старая"])
+                photo, keys = route(db, message("Следующая книга"))
+                self.assertIsInstance(photo, BookPhoto)
+                self.assertEqual(photo.caption, "Том 1\n\nПометка")
+                with db:
+                    route(db, message(""), keys["inline_keyboard"][0][0]["callback_data"])
+                self.assertIn("новых — 0", import_catalog(db, 7, bundle))
+                self.assertEqual(db.execute("SELECT count(*) FROM books WHERE chat=7").fetchone(), (10,))
+            finally:
+                db.close()
+            db = connect(path)
+            try:
+                photo, _ = route(db, message("/next"))
+                self.assertEqual(photo.caption.splitlines()[0], "Том 2")
+                self.assertEqual(db.execute("SELECT count(*) FROM books WHERE chat=7 AND finished=1").fetchone(), (2,))
+                self.assertEqual(route(db, {"chat": {"id": 8}, "text": "/next"})[0], "Чужая")
+            finally:
+                db.close()
+
+    def test_bad_zip_leaves_database_untouched(self):
+        db = connect(":memory:")
+        self.addCleanup(db.close)
+        import_catalog(db, 7, archive(["Книга"]))
+        before = list(db.iterdump())
+        status, _ = import_document(db, 7, {"file_name": "books.zip", "file_id": "x"},
+                                    lambda _: archive(["Один", "один"]))
+        self.assertIn("дубли", status)
+        self.assertEqual(list(db.iterdump()), before)
+
+    def test_photo_and_button_share_one_telegram_request(self):
+        received = []
+        def api(method, jpeg=None, **params):
+            body, content_type = telegram_body(params, jpeg)
+            msg = message_from_bytes(f"Content-Type: {content_type}\r\n\r\n".encode() + body, policy=default)
+            parts = {part.get_param("name", header="Content-Disposition"): part.get_payload(decode=True)
+                     for part in msg.iter_parts()}
+            received.append((method, parts))
+
+        markup = {"inline_keyboard": [[{"text": "Прочитано", "callback_data": "done:1"}]]}
+        send_reply(api, 7, BookPhoto("Книга", b"\xff\xd8\xff\xd9"), markup)
+        self.assertEqual(len(received), 1)
+        method, parts = received[0]
+        self.assertEqual(method, "sendPhoto")
+        self.assertEqual(parts["caption"].decode(), "Книга")
+        self.assertEqual(parts["photo"], b"\xff\xd8\xff\xd9")
+        self.assertEqual(json.loads(parts["reply_markup"]), markup)

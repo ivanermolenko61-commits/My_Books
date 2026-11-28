@@ -4,9 +4,12 @@ import json
 import os
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from book_catalog import BookPhoto, MAX_ARCHIVE, import_catalog
 
 
 MENU = {"keyboard": [["Вся очередь", "Следующая книга"]], "resize_keyboard": True}
@@ -21,6 +24,10 @@ def connect(path):
             id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, title TEXT NOT NULL,
             finished INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS book_cards (
+            book_id INTEGER PRIMARY KEY REFERENCES books(id), sort_order INTEGER,
+            caption TEXT NOT NULL, photo BLOB NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS queue ON books(chat, finished, id);
         CREATE TABLE IF NOT EXISTS additions (chat INTEGER, message INTEGER,
             PRIMARY KEY (chat, message));
@@ -33,15 +40,28 @@ def button(label, action):
 
 
 def listing(db, chat, after=0, single=False):
-    rows = db.execute("SELECT id,title FROM books WHERE chat=? AND finished=0 AND id>? "
-                      "ORDER BY id LIMIT ?", (chat, after, 1 if single else PAGE + 1)).fetchall()
+    cursor = None
+    if after:
+        cursor = db.execute("SELECT COALESCE(c.sort_order,b.id) FROM books b "
+                            "LEFT JOIN book_cards c ON c.book_id=b.id WHERE b.chat=? AND b.id=?",
+                            (chat, after)).fetchone()
+        if cursor is None:
+            return "Открой очередь ещё раз.", MENU
+    source = (" FROM books b LEFT JOIN book_cards c ON c.book_id=b.id "
+              "WHERE b.chat=? AND b.finished=0")
+    ordering = "COALESCE(c.sort_order,b.id)"
+    where = " AND " + ordering + ">?" if cursor else ""
+    args = (chat, cursor[0]) if cursor else (chat,)
+    rows = db.execute("SELECT b.id,b.title" + source + where + " ORDER BY " + ordering + " LIMIT ?",
+                      (*args, 1 if single else PAGE + 1)).fetchall()
     if not rows:
         return ("Дальше книг нет." if after else EMPTY), MENU
     if single:
         key, title = rows[0]
-        return title, {"inline_keyboard": [[button("Прочитано", f"done:{key}")]]}
-    start = db.execute("SELECT count(*) FROM books WHERE chat=? AND finished=0 AND id<=?",
-                       (chat, after)).fetchone()[0]
+        card = db.execute("SELECT caption,photo FROM book_cards WHERE book_id=?", (key,)).fetchone()
+        return (BookPhoto(*card) if card else title), {"inline_keyboard": [[button("Прочитано", f"done:{key}")]]}
+    start = (db.execute("SELECT count(*)" + source + " AND " + ordering + "<=?", args).fetchone()[0]
+             if cursor else 0)
     lines = ["Очередь чтения"]
     keyboard = []
     for number, (key, title) in enumerate(rows[:PAGE], start + 1):
@@ -75,6 +95,7 @@ def route(db, message, action=None):
     if command in ("/start", "/help"):
         return ("Пришли название или несколько книг, по одной на строку. Я добавлю их в конец "
                 "очереди. Кнопка «Следующая книга» покажет первую непрочитанную. "
+                "Для импорта с обложками пришли ZIP с queue.json и фотографиями. "
                 "Когда закончишь, нажми «Прочитано» под книгой."), MENU
     if command == "/queue" or value == "Вся очередь":
         return listing(db, chat)
@@ -98,6 +119,47 @@ def route(db, message, action=None):
             f"Добавлено книг — {len(titles)}. Порядок сохранён."), MENU
 
 
+def telegram_body(params, jpeg=None):
+    if jpeg is None:
+        return json.dumps(params).encode(), "application/json"
+    boundary = uuid.uuid4().hex
+    parts = []
+    for key, value in params.items():
+        text = json.dumps(value, ensure_ascii=False) if isinstance(value, dict) else str(value)
+        parts.extend([f"--{boundary}".encode(), f'Content-Disposition: form-data; name="{key}"'.encode(),
+                      b"", text.encode()])
+    parts.extend([f"--{boundary}".encode(), b'Content-Disposition: form-data; name="photo"; filename="cover.jpg"',
+                  b"Content-Type: image/jpeg", b"", jpeg, f"--{boundary}--".encode(), b""])
+    return b"\r\n".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def import_document(db, chat, document, download):
+    if not document.get("file_name", "").lower().endswith(".zip"):
+        return "Для импорта очереди пришли ZIP с queue.json и обложками.", MENU
+    try:
+        if document.get("file_size", 0) > MAX_ARCHIVE:
+            raise ValueError("Размер ZIP должен быть до 8 МБ.")
+        return import_catalog(db, chat, download(document["file_id"])), MENU
+    except HTTPError as err:
+        if err.code != 400:
+            raise
+        return "Telegram не отдал файл. Отправь архив ещё раз.", MENU
+    except ValueError as err:
+        return str(err), MENU
+
+
+def send_reply(api, chat, reply, markup):
+    if isinstance(reply, BookPhoto):
+        try:
+            api("sendPhoto", jpeg=reply.jpeg, chat_id=chat, caption=reply.caption, reply_markup=markup)
+            return
+        except HTTPError as err:
+            if err.code != 400:
+                raise
+        reply = reply.caption + "\n\nTelegram не принял обложку."
+    api("sendMessage", chat_id=chat, text=reply, reply_markup=markup)
+
+
 def run():
     token = os.getenv("BOOK_BOT_TOKEN") or os.getenv("BOT_TOKEN") or getpass.getpass("Токен книжного бота из BotFather: ")
     if not token.strip():
@@ -106,11 +168,18 @@ def run():
     data_dir.mkdir(parents=True, exist_ok=True)
     db = connect(data_dir / "books.sqlite3")
 
-    def api(method, **params):
+    def api(method, jpeg=None, **params):
+        body, content_type = telegram_body(params, jpeg)
         request = Request(f"https://api.telegram.org/bot{token.strip()}/{method}",
-                          data=json.dumps(params).encode(), headers={"Content-Type": "application/json"})
+                          data=body, headers={"Content-Type": content_type})
         with urlopen(request, timeout=45) as response:
             return json.load(response)["result"]
+
+    def download(file_id):
+        info = api("getFile", file_id=file_id)
+        url = f"https://api.telegram.org/file/bot{token.strip()}/{info['file_path']}"
+        with urlopen(url, timeout=45) as response:
+            return response.read(MAX_ARCHIVE + 1)
 
     offset = None
     ready = False
@@ -127,8 +196,11 @@ def run():
                 callback = update.get("callback_query", {})
                 message = callback.get("message") or update.get("message", {})
                 if message.get("chat", {}).get("type") == "private":
-                    with db:
-                        reply, markup = route(db, message, callback.get("data"))
+                    if "document" in message and not callback:
+                        reply, markup = import_document(db, message["chat"]["id"], message["document"], download)
+                    else:
+                        with db:
+                            reply, markup = route(db, message, callback.get("data"))
                     if callback:
                         try:
                             api("answerCallbackQuery", callback_query_id=callback["id"])
@@ -136,7 +208,7 @@ def run():
                             if err.code != 400:
                                 raise
                     try:
-                        api("sendMessage", chat_id=message["chat"]["id"], text=reply, reply_markup=markup)
+                        send_reply(api, message["chat"]["id"], reply, markup)
                     except HTTPError as err:
                         if err.code != 403:
                             raise
