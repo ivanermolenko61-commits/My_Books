@@ -28,6 +28,10 @@ def connect(path):
             book_id INTEGER PRIMARY KEY REFERENCES books(id), sort_order INTEGER,
             caption TEXT NOT NULL, photo BLOB NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS book_ratings (
+            book_id INTEGER PRIMARY KEY REFERENCES books(id),
+            score INTEGER NOT NULL CHECK(score IN (1,2,3,4,5))
+        );
         CREATE TABLE IF NOT EXISTS owner_catalogs (
             username TEXT PRIMARY KEY COLLATE NOCASE, archive BLOB, bound_chat INTEGER,
             CHECK ((archive IS NULL) != (bound_chat IS NULL))
@@ -81,6 +85,12 @@ def route(db, message, action=None):
     chat = message["chat"]["id"]
     if action is not None:
         verb, _, key = action.partition(":")
+        score = None
+        if verb == "rate":
+            key, _, choice = key.partition(":")
+            if choice not in ("1", "2", "3", "4", "5"):
+                return "Выбери оценку от 1 до 5.", MENU
+            score = int(choice)
         if not key.isascii() or not key.isdigit() or len(key) > 18:
             return "Открой очередь ещё раз.", MENU
         if verb == "page":
@@ -93,15 +103,26 @@ def route(db, message, action=None):
             if row[1] is None:
                 return f"Для книги «{row[0]}» пока нет фотографии обложки.", MENU
             return BookPhoto(row[0], row[1]), MENU
-        if verb == "done":
-            row = db.execute("SELECT title,finished FROM books WHERE chat=? AND id=?",
+        if verb in ("done", "rate"):
+            row = db.execute("SELECT b.title,b.finished,r.score FROM books b "
+                             "LEFT JOIN book_ratings r ON r.book_id=b.id WHERE b.chat=? AND b.id=?",
                              (chat, int(key))).fetchone()
-            if not row:
+            if row is None:
                 return "Книга не найдена.", MENU
-            if row[1]:
-                return f"Уже в прочитанных — {row[0]}", MENU
-            db.execute("UPDATE books SET finished=1 WHERE chat=? AND id=?", (chat, int(key)))
-            return f"Прочитано — {row[0]}", MENU
+            title, finished, previous = row
+            if verb == "rate":
+                if not finished:
+                    return "Сначала отметь книгу как прочитанную.", MENU
+                db.execute("INSERT INTO book_ratings(book_id,score) VALUES (?,?) "
+                           "ON CONFLICT(book_id) DO UPDATE SET score=excluded.score", (int(key), score))
+                return f"«{title}» — твоя оценка {score}/5.", MENU
+            if not finished:
+                db.execute("UPDATE books SET finished=1 WHERE chat=? AND id=?", (chat, int(key)))
+            prompt = "Как тебе книга? 1 — не понравилась, 5 — очень понравилась."
+            if previous is not None:
+                prompt = f"Твоя оценка {previous}/5. Можно выбрать другую."
+            choices = [button(str(n), f"rate:{key}:{n}") for n in range(1, 6)]
+            return f"Прочитано — {title}\n{prompt}", {"inline_keyboard": [choices]}
         return "Открой очередь ещё раз.", MENU
     value = message.get("text", "").strip()
     command = value.split(maxsplit=1)[0].split("@")[0] if value else ""
