@@ -2,6 +2,7 @@
 import getpass
 import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -37,6 +38,13 @@ def connect(path):
             CHECK ((archive IS NULL) != (bound_chat IS NULL))
         );
         CREATE INDEX IF NOT EXISTS queue ON books(chat, finished, id);
+        CREATE TABLE IF NOT EXISTS reading_durations (
+            book_id INTEGER PRIMARY KEY REFERENCES books(id), days INTEGER NOT NULL CHECK(days > 0),
+            baseline REAL
+        );
+        CREATE TABLE IF NOT EXISTS pending_duration (chat INTEGER PRIMARY KEY, book_id INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS duration_messages (chat INTEGER, message INTEGER, book_id INTEGER,
+            PRIMARY KEY(chat,message));
         CREATE TABLE IF NOT EXISTS additions (chat INTEGER, message INTEGER,
             PRIMARY KEY (chat, message));
     """)
@@ -45,6 +53,68 @@ def connect(path):
 
 def button(label, action):
     return {"text": label, "callback_data": action}
+
+
+# Older cards have a range. Catalog imports can also supply a single duration.
+TIME_LINE = re.compile(r"^⏱ По часу в день — (?:примерно )?(\d+)(?:–(\d+))? дн\.(.*)$", re.M)
+
+
+def baseline_days(caption):
+    match = TIME_LINE.search(caption)
+    if match:
+        return (int(match[1]) + int(match[2] or match[1])) / 2
+    return None
+
+
+def day_label(days):
+    ending = days % 10
+    word = "дней" if 11 <= days % 100 <= 14 else ("день" if ending == 1 else "дня" if 2 <= ending <= 4 else "дней")
+    return f"{days} {word}"
+
+
+def timed_caption(db, chat, caption):
+    actual, baseline, typical = db.execute(
+        "SELECT SUM(CASE WHEN baseline IS NOT NULL THEN days END), SUM(baseline), AVG(days) "
+        "FROM reading_durations JOIN books ON id=book_id WHERE chat=?", (chat,)
+    ).fetchone()
+    size = baseline_days(caption)
+    forecast = size * (actual / baseline if baseline else 1) if size else (typical or 8)
+    line = "⏱ По часу в день — " + day_label(max(1, int(forecast + 0.5))) + "."
+    if TIME_LINE.search(caption):
+        return TIME_LINE.sub(lambda m: line + m[3], caption)
+    return caption + "\n\n" + line
+
+
+def rating_buttons(key):
+    return {"inline_keyboard": [[button(str(n), f"rate:{key}:{n}") for n in range(1, 6)]]}
+
+
+def days_prompt(key, title):
+    return f"За сколько дней ты прочитал «{title}»? Пришли число дней. (Книга №{key})"
+
+
+def duration_input(db, chat, message, value):
+    replied = message.get("reply_to_message") or {}
+    reply_text = replied.get("text", "")
+    match = re.search(r"\(Книга №(\d+)\)$", reply_text) if replied.get("from", {}).get("is_bot") else None
+    pending = db.execute("SELECT book_id FROM pending_duration WHERE chat=?", (chat,)).fetchone()
+    if not (match or pending):
+        return None
+    key = int(match[1]) if match else pending[0]
+    row = db.execute("SELECT b.title,c.caption,r.score FROM books b LEFT JOIN book_cards c ON c.book_id=b.id "
+                     "LEFT JOIN book_ratings r ON r.book_id=b.id WHERE b.id=? AND b.chat=? AND b.finished=1",
+                     (key, chat)).fetchone()
+    if row is None:
+        return "Книга не найдена в прочитанных.", MENU
+    if not re.fullmatch(r"[0-9]{1,6}", value) or int(value) < 1:
+        return days_prompt(key, row[0]) + "\nНужно целое число больше нуля. Для новой книги используй /add.", MENU
+    days = int(value)
+    db.execute("INSERT INTO reading_durations VALUES (?,?,?) ON CONFLICT(book_id) DO UPDATE SET days=excluded.days",
+               (key, days, baseline_days(row[1] or "")))
+    db.execute("INSERT INTO duration_messages VALUES (?,?,?)", (chat, message["message_id"], key))
+    db.execute("DELETE FROM pending_duration WHERE chat=? AND book_id=?", (chat, key))
+    text = f"«{row[0]}» — {day_label(days)}. Срок сохранён."
+    return (text, MENU) if row[2] else (text + "\nКак тебе книга? Поставь оценку от 1 до 5.", rating_buttons(key))
 
 
 def listing(db, chat, after=0, single=False):
@@ -67,7 +137,7 @@ def listing(db, chat, after=0, single=False):
     if single:
         key, title = rows[0]
         card = db.execute("SELECT caption,photo FROM book_cards WHERE book_id=?", (key,)).fetchone()
-        return (BookPhoto(*card) if card else title), {"inline_keyboard": [[button("Прочитано", f"done:{key}")]]}
+        return (BookPhoto(timed_caption(db, chat, card[0]), card[1]) if card else timed_caption(db, chat, title)), {"inline_keyboard": [[button("Прочитано", f"done:{key}")]]}
     start = (db.execute("SELECT count(*)" + source + " AND " + ordering + "<=?", args).fetchone()[0]
              if cursor else 0)
     lines = ["Очередь чтения"]
@@ -83,7 +153,7 @@ def listing(db, chat, after=0, single=False):
 
 def read_books(db, chat, before=0):
     rows = db.execute(
-        "SELECT b.id,b.title,r.score FROM books b LEFT JOIN book_ratings r ON r.book_id=b.id "
+        "SELECT b.id,b.title,r.score,d.days FROM books b LEFT JOIN book_ratings r ON r.book_id=b.id LEFT JOIN reading_durations d ON d.book_id=b.id "
         "WHERE b.chat=? AND b.finished=1 AND (?=0 OR b.id<?) ORDER BY b.id DESC LIMIT ?",
         (chat, before, before, PAGE + 1),
     ).fetchall()
@@ -91,10 +161,12 @@ def read_books(db, chat, before=0):
         return "Пока нет отмеченных томов." if not before else "Конец списка прочитанных.", MENU
     lines = ["Прочитанные книги"]
     buttons = []
-    for number, (key, title, score) in enumerate(rows[:PAGE], 1):
+    for number, (key, title, score, days) in enumerate(rows[:PAGE], 1):
         label = f"{score}/5" if score is not None else "без оценки"
+        if days:
+            label += ", " + day_label(days)
         lines.append(f"{number}. {title} — {label}")
-        buttons.append([button(f"№ {number} · Оценить", f"done:{key}"),
+        buttons.append([button(f"№ {number} · Оценка и дни", f"done:{key}"),
                         button("Фото", f"photo:{key}")])
     if len(rows) > PAGE:
         buttons.append([button("Дальше →", f"history:{rows[PAGE - 1][0]}")])
@@ -137,14 +209,21 @@ def route(db, message, action=None):
                     return "Сначала отметь книгу как прочитанную.", MENU
                 db.execute("INSERT INTO book_ratings(book_id,score) VALUES (?,?) "
                            "ON CONFLICT(book_id) DO UPDATE SET score=excluded.score", (int(key), score))
-                return f"«{title}» — твоя оценка {score}/5.", MENU
+                text = f"«{title}» — твоя оценка {score}/5."
+                if db.execute("SELECT 1 FROM pending_duration WHERE chat=? AND book_id=?", (chat, key)).fetchone():
+                    text += "\n" + days_prompt(key, title)
+                return text, MENU
             if not finished:
                 db.execute("UPDATE books SET finished=1 WHERE chat=? AND id=?", (chat, int(key)))
-            prompt = "Как тебе книга? 1 — не понравилась, 5 — очень понравилась."
-            if previous is not None:
-                prompt = f"Твоя оценка {previous}/5. Можно выбрать другую."
-            choices = [button(str(n), f"rate:{key}:{n}") for n in range(1, 6)]
-            return f"Прочитано — {title}\n{prompt}", {"inline_keyboard": [choices]}
+            db.execute("INSERT OR REPLACE INTO pending_duration VALUES (?,?)", (chat, int(key)))
+            saved = db.execute("SELECT days FROM reading_durations WHERE book_id=?", (key,)).fetchone()
+            text = f"Прочитано — {title}."
+            if saved:
+                text += " Записано: " + day_label(saved[0]) + "."
+            if previous:
+                text += f" Твоя оценка: {previous}/5."
+            text += "\nОценка от 1 до 5 — кнопками ниже.\n" + days_prompt(key, title)
+            return text, rating_buttons(key)
         return "Открой очередь ещё раз.", MENU
     value = message.get("text", "").strip()
     command = value.split(maxsplit=1)[0].split("@")[0] if value else ""
@@ -159,6 +238,12 @@ def route(db, message, action=None):
         return listing(db, chat)
     if command == "/next" or value == "Следующая книга":
         return listing(db, chat, single=True)
+    if not command.startswith("/"):
+        if db.execute("SELECT 1 FROM duration_messages WHERE chat=? AND message=?", (chat, message["message_id"])).fetchone():
+            return "Срок уже сохранён.", MENU
+        duration = duration_input(db, chat, message, value)
+        if duration is not None:
+            return duration
     if command == "/add":
         parts = value.split(maxsplit=1)
         value = parts[1] if len(parts) > 1 else ""
