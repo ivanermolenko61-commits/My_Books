@@ -51,7 +51,7 @@ class CatalogTests(unittest.TestCase):
                 self.assertEqual(page2.splitlines()[1:], ["7. Том 8", "8. Том 9", "9. Старая"])
                 photo, keys = route(db, message("Следующая книга"))
                 self.assertIsInstance(photo, BookPhoto)
-                self.assertEqual(photo.caption, "Том 1\n\nПометка")
+                self.assertEqual(photo.caption, "Том 1\n\nПометка\n\n⏱ По часу в день — 8 дней.")
                 with db:
                     route(db, message(""), keys["inline_keyboard"][0][0]["callback_data"])
                 self.assertIn("новых — 0", import_catalog(db, 7, bundle))
@@ -63,7 +63,7 @@ class CatalogTests(unittest.TestCase):
                 photo, _ = route(db, message("/next"))
                 self.assertEqual(photo.caption.splitlines()[0], "Том 2")
                 self.assertEqual(db.execute("SELECT count(*) FROM books WHERE chat=7 AND finished=1").fetchone(), (2,))
-                self.assertEqual(route(db, {"chat": {"id": 8}, "text": "/next"})[0], "Чужая")
+                self.assertEqual(route(db, {"chat": {"id": 8}, "text": "/next"})[0], "Чужая\n\n⏱ По часу в день — 8 дней.")
             finally:
                 db.close()
 
