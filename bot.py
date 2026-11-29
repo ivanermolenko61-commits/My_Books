@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 from book_catalog import BookPhoto, MAX_ARCHIVE, bind_catalog, import_catalog
 
 
-MENU = {"keyboard": [["Вся очередь", "Следующая книга"]], "resize_keyboard": True}
+MENU = {"keyboard": [["Вся очередь", "Следующая книга"], ["Прочитанные"]], "resize_keyboard": True}
 EMPTY = "Очередь пуста. Пришли название книги или список, по одной книге на строку."
 PAGE = 6
 
@@ -81,6 +81,26 @@ def listing(db, chat, after=0, single=False):
     return "\n".join(lines), {"inline_keyboard": keyboard}
 
 
+def read_books(db, chat, before=0):
+    rows = db.execute(
+        "SELECT b.id,b.title,r.score FROM books b LEFT JOIN book_ratings r ON r.book_id=b.id "
+        "WHERE b.chat=? AND b.finished=1 AND (?=0 OR b.id<?) ORDER BY b.id DESC LIMIT ?",
+        (chat, before, before, PAGE + 1),
+    ).fetchall()
+    if not rows:
+        return "Пока нет отмеченных томов." if not before else "Конец списка прочитанных.", MENU
+    lines = ["Прочитанные книги"]
+    buttons = []
+    for number, (key, title, score) in enumerate(rows[:PAGE], 1):
+        label = f"{score}/5" if score is not None else "без оценки"
+        lines.append(f"{number}. {title} — {label}")
+        buttons.append([button(f"№ {number} · Оценить", f"done:{key}"),
+                        button("Фото", f"photo:{key}")])
+    if len(rows) > PAGE:
+        buttons.append([button("Дальше →", f"history:{rows[PAGE - 1][0]}")])
+    return "\n".join(lines), {"inline_keyboard": buttons}
+
+
 def route(db, message, action=None):
     chat = message["chat"]["id"]
     if action is not None:
@@ -93,6 +113,8 @@ def route(db, message, action=None):
             score = int(choice)
         if not key.isascii() or not key.isdigit() or len(key) > 18:
             return "Открой очередь ещё раз.", MENU
+        if verb == "history":
+            return read_books(db, chat, int(key))
         if verb == "page":
             return listing(db, chat, int(key))
         if verb == "photo":
@@ -130,7 +152,9 @@ def route(db, message, action=None):
         return ("Пришли название или несколько книг, по одной на строку. Я добавлю их в конец "
                 "очереди. Кнопка «Следующая книга» покажет первую непрочитанную. "
                 "Для импорта с обложками пришли ZIP с queue.json и фотографиями. "
-                "Когда закончишь, нажми «Прочитано» под книгой."), MENU
+                "Отмеченные книги и оценки — в разделе «Прочитанные» (/history)."), MENU
+    if command == "/history" or value == "Прочитанные":
+        return read_books(db, chat)
     if command == "/queue" or value == "Вся очередь":
         return listing(db, chat)
     if command == "/next" or value == "Следующая книга":
@@ -139,7 +163,7 @@ def route(db, message, action=None):
         parts = value.split(maxsplit=1)
         value = parts[1] if len(parts) > 1 else ""
     elif command.startswith("/"):
-        return "Доступные команды — /queue, /next, /add и /help.", MENU
+        return "Доступные команды — /queue, /next, /history, /add и /help.", MENU
     titles = [s.strip() for s in value.splitlines() if s.strip()]
     if not titles:
         return "Пришли название книги текстом.", MENU
