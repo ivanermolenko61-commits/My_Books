@@ -21,6 +21,14 @@ def title_key(title):
     return " ".join(title.casefold().replace("ё", "е").split())
 
 
+def reading_time(pages, slow=30, fast=50):
+    if any(type(n) is not int or n <= 0 for n in (pages, slow, fast)) or slow > fast:
+        raise ValueError("Проверь объём чтения и диапазон скорости.")
+    lower, upper = (pages + fast - 1) // fast, (pages + slow - 1) // slow
+    days = str(lower) if lower == upper else f"{lower}–{upper}"
+    return f"⏱ По часу в день — примерно {days} дн."
+
+
 def read_catalog(raw):
     if len(raw) > MAX_ARCHIVE:
         raise ValueError("Размер ZIP должен быть до 8 МБ.")
@@ -48,6 +56,9 @@ def read_catalog(raw):
                 fields = [title.strip()] + [row.get(k, "") for k in ("author_and_edition", "reading_note", "cover_note")]
                 if not all(isinstance(s, str) for s in fields):
                     raise ValueError("Подписи должны быть текстовыми.")
+                if "reading_pages" in row:
+                    fields.append(reading_time(row["reading_pages"], row.get("slow_pages_per_hour", 30),
+                                               row.get("fast_pages_per_hour", 50)))
                 caption = "\n\n".join(s.strip() for s in fields if s.strip())
                 if len(caption.encode("utf-16-le")) > 2048:
                     raise ValueError("Подпись к фотографии длиннее 1024 символов.")
