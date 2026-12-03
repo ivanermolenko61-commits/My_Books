@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -30,7 +31,7 @@ class ReadingTimerTests(unittest.TestCase):
         finish, _ = self.route("2026-10-15", "done:1")
         self.assertIn("4 дня", finish)
         self.assertNotIn("Пришли число", finish)
-        with bot.connect(self.path) as reopened:
+        with closing(bot.connect(self.path)) as reopened:
             self.assertEqual(reopened.execute("SELECT started_on,finished_on FROM reading_periods").fetchone(),
                              ("2026-10-11", "2026-10-15"))
             self.assertIn("4 дня", bot.read_books(reopened, 10)[0])
