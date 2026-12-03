@@ -53,7 +53,9 @@ class CatalogTests(unittest.TestCase):
                 self.assertIsInstance(photo, BookPhoto)
                 self.assertEqual(photo.caption, "Том 1\n\nПометка\n\n⏱ По часу в день — 8 дней.")
                 with db:
-                    route(db, message(""), keys["inline_keyboard"][0][0]["callback_data"])
+                    flow = keys["inline_keyboard"][0]
+                    _, started = route(db, message(""), next(x["callback_data"] for x in flow if x["callback_data"].startswith("begin:")))
+                    route(db, message(""), started["inline_keyboard"][0][0]["callback_data"])
                 self.assertIn("новых — 0", import_catalog(db, 7, bundle))
                 self.assertEqual(db.execute("SELECT count(*) FROM books WHERE chat=7").fetchone(), (10,))
             finally:
