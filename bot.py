@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 from book_catalog import BookPhoto, MAX_ARCHIVE, bind_catalog, import_catalog
 
 
-MENU = {"keyboard": [["Вся очередь", "Следующая книга"], ["Прочитанные"]], "resize_keyboard": True}
+MENU = {"keyboard": [["Вся очередь", "Следующая книга"], ["Прочитанные", "Рекомендации"], ["Срок очереди"]], "resize_keyboard": True}
 EMPTY = "Очередь пуста. Пришли название книги или список, по одной книге на строку."
 PAGE = 6
 
@@ -61,7 +61,7 @@ def button(label, action):
 
 
 # Older cards have a range. Catalog imports can also supply a single duration.
-TIME_LINE = re.compile(r"^⏱ По часу в день — (?:примерно )?(\d+)(?:–(\d+))? дн\.(.*)$", re.M)
+TIME_LINE = re.compile(r"^⏱ По часу в день — (?:примерно )?(\d+)(?:–(\d+))? (?:дн|день|дня|дней)\.(.*)$", re.M)
 
 
 def baseline_days(caption):
@@ -77,14 +77,70 @@ def day_label(days):
     return f"{days} {word}"
 
 
-def timed_caption(db, chat, caption):
-    actual, baseline, typical = db.execute(
-        "SELECT SUM(CASE WHEN baseline IS NOT NULL THEN days END), SUM(baseline), AVG(days) "
-        "FROM reading_durations JOIN books ON id=book_id WHERE chat=?", (chat,)
+RECOMMENDATIONS = (
+    ("Зелёная миля", "Стивен Кинг", "Мистика и нравственный выбор. Стоит прочитать до фильма."),
+    ("Убийство Роджера Экройда", "Агата Кристи", "Загадка Пуаро. После «Стайлза», до «Восточного экспресса»."),
+    ("Бегущий за ветром", "Халед Хоссейни", "Как детская дружба и один поступок меняют две судьбы."),
+    ("Таинственная река", "Деннис Лихэйн", "Расследование убийства связывает троих друзей детства."),
+    ("Убийства в десятиугольном доме", "Юкито Аяцудзи", "Остров и замкнутый круг подозреваемых. Начало цикла."),
+    ("Вторая жизнь Уве", "Фредрик Бакман", "История о том, как соседи возвращают человеку интерес к жизни."),
+    ("Тёмная материя", "Блейк Крауч", "Фантастический триллер о цене одного выбора."),
+    ("Морской волк", "Джек Лондон", "Книжный человек учится выживать в море и отстаивать убеждения."),
+    ("Престиж", "Кристофер Прист", "Соперничество иллюзионистов перерастает в одержимость."),
+    ("Книжный вор", "Маркус Зусак", "История взросления и спасительной силы книг во время войны."),
+)
+
+
+def recommendations(db, chat):
+    def normalize(title):
+        return " " + " ".join(re.findall(r"\w+", title.casefold().replace("ё", "е"))) + " "
+
+    owned = [normalize(t) for t, in db.execute("SELECT title FROM books WHERE chat=?", (chat,))]
+    items = [f"{title} — {author}\n{note}" for title, author, note in RECOMMENDATIONS
+             if not any(normalize(title) in t for t in owned)]
+    if not items:
+        return "Все рекомендации уже есть в очереди или прочитаны.", MENU
+    return "Рекомендации · вне очереди\n\n" + "\n\n".join(
+        f"{i}. {item}" for i, item in enumerate(items, 1)), MENU
+
+
+def reading_pace(db, chat):
+    actual, baseline, typical, count = db.execute(
+        "SELECT SUM(CASE WHEN baseline>0 THEN days END), SUM(CASE WHEN baseline>0 THEN baseline END), "
+        "AVG(days), COUNT(*) FROM reading_durations JOIN books ON id=book_id "
+        "WHERE chat=? AND finished=1 AND days>0", (chat,)
     ).fetchone()
-    size = baseline_days(caption)
-    forecast = size * (actual / baseline if baseline else 1) if size else (typical or 8)
-    line = "⏱ По часу в день — " + day_label(max(1, int(forecast + 0.5))) + "."
+    return (actual / baseline if baseline else (typical or 8) / 8), typical or 8, count
+
+
+def forecast_days(caption, pace):
+    factor, typical, _ = pace
+    size = baseline_days(caption or "")
+    return max(1, int((size * factor if size else typical) + 0.5))
+
+
+def queue_summary(db, chat):
+    pace = reading_pace(db, chat)
+    today = reading_today()
+    total = count = 0
+    for caption, started in db.execute(
+        "SELECT c.caption, p.started_on FROM books b LEFT JOIN book_cards c ON c.book_id=b.id "
+        "LEFT JOIN reading_periods p ON p.book_id=b.id WHERE b.chat=? AND b.finished=0", (chat,)
+    ):
+        elapsed = max(0, (today - date.fromisoformat(started)).days) if started else 0
+        total += max(1, forecast_days(caption, pace) - elapsed)
+        count += 1
+    if not count:
+        return "Очередь пуста · 0 дней"
+    basis = f"Учтено замеров — {pace[2]}" if pace[2] else "Расчёт по часу в день"
+    finish = ""
+    if total <= (date.max - today).days:
+        finish = (today + timedelta(days=total)).strftime(" · до %d.%m.%Y")
+    return f"Книг в очереди — {count}\n⏱ Осталось {day_label(total)}{finish}\n{basis}"
+
+
+def timed_caption(db, chat, caption):
+    line = "⏱ По часу в день — " + day_label(forecast_days(caption, reading_pace(db, chat))) + "."
     if TIME_LINE.search(caption):
         return TIME_LINE.sub(lambda m: line + m[3], caption)
     return caption + "\n\n" + line
@@ -169,7 +225,7 @@ def duration_input(db, chat, message, value):
                (key, days, baseline_days(row[1] or "")))
     db.execute("INSERT INTO duration_messages VALUES (?,?,?)", (chat, message["message_id"], key))
     db.execute("DELETE FROM pending_duration WHERE chat=? AND book_id=?", (chat, key))
-    text = f"«{row[0]}» — {day_label(days)}. Срок сохранён."
+    text = f"«{row[0]}» — {day_label(days)}. Срок сохранён.\n" + queue_summary(db, chat)
     return (text, MENU) if row[2] else (text + "\nКак тебе книга? Поставь оценку от 1 до 5.", rating_buttons(key))
 
 
@@ -200,7 +256,7 @@ def listing(db, chat, after=0, single=False):
         return (BookPhoto(caption, card[1]) if card else caption), {"inline_keyboard": [actions]}
     start = (db.execute("SELECT count(*)" + source + " AND " + ordering + "<=?", args).fetchone()[0]
              if cursor else 0)
-    lines = ["Очередь чтения"]
+    lines = ["Очередь чтения"] if after else ["Очередь чтения", queue_summary(db, chat), ""]
     keyboard = []
     for number, (key, title) in enumerate(rows[:PAGE], start + 1):
         actions, started = reading_buttons(db, key)
@@ -292,6 +348,8 @@ def route(db, message, action=None):
                 db.execute("UPDATE books SET finished=1 WHERE chat=? AND id=?", (chat, int(key)))
             saved = db.execute("SELECT days FROM reading_durations WHERE book_id=?", (key,)).fetchone()
             text = f"Прочитано — {title}."
+            if not finished:
+                text += "\n" + queue_summary(db, chat) + "\n"
             if saved:
                 text += " Записано: " + day_label(saved[0]) + "."
             if previous:
@@ -310,9 +368,14 @@ def route(db, message, action=None):
                 "Отметь «Начал читать» и «Прочитал» — я посчитаю дни. "
                 "Если начал раньше: /begin ГГГГ-ММ-ДД Название книги. "
                 "Для импорта с обложками пришли ZIP с queue.json и фотографиями. "
-                "Отмеченные книги и оценки — в разделе «Прочитанные» (/history)."), MENU
+                "Отмеченные книги и оценки — в разделе «Прочитанные» (/history). "
+                "Срок очереди — /eta. Рекомендации — /recommendations."), MENU
     if command == "/begin":
         return backdate_start(db, chat, value)
+    if command == "/recommendations" or value == "Рекомендации":
+        return recommendations(db, chat)
+    if command == "/eta" or value == "Срок очереди":
+        return queue_summary(db, chat), MENU
     if command == "/history" or value == "Прочитанные":
         return read_books(db, chat)
     if command == "/queue" or value == "Вся очередь":
@@ -329,7 +392,7 @@ def route(db, message, action=None):
         parts = value.split(maxsplit=1)
         value = parts[1] if len(parts) > 1 else ""
     elif command.startswith("/"):
-        return "Доступные команды — /queue, /next, /history, /begin, /add и /help.", MENU
+        return "Доступные команды — /queue, /next, /history, /eta, /recommendations, /begin, /add и /help.", MENU
     titles = [s.strip() for s in value.splitlines() if s.strip()]
     if not titles:
         return "Пришли название книги текстом.", MENU
